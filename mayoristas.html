@@ -132,6 +132,10 @@
     </div>
   </div>
 
+  <!-- Aviso de antigüedad de los precios: si el sistema dejó de publicar,
+       acá se ve enseguida en lugar de pasar desapercibido. -->
+  <div id="barra-fecha" style="display:none;padding:7px 14px;font-size:0.78rem;font-weight:700;text-align:center;"></div>
+
   <div class="filtros">
     <input type="text" id="buscador" class="buscador" placeholder="🔍 Buscar por marca (Marlboro, Camel...)" oninput="filtrarProductos()">
     <div id="chips-familias" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
@@ -215,23 +219,9 @@ window.fmt = function(n){ return Math.round(Number(n)||0).toLocaleString('es-AR'
 <!-- ============== FIREBASE Y LÓGICA ============================ -->
 <!-- ============================================================ -->
 <script type="module">
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-import { getFirestore, doc, getDoc, onSnapshot, setDoc, collection }
-  from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
-
-const firebaseConfig = {
-  apiKey: "AIzaSyBfIyFUkg3Ys8Z66AAaqmn42CQ1B9i9eug",
-  authDomain: "estacion-don-ramon-bb3be.firebaseapp.com",
-  projectId: "estacion-don-ramon-bb3be",
-  storageBucket: "estacion-don-ramon-bb3be.firebasestorage.app",
-  messagingSenderId: "481874293546",
-  appId: "1:481874293546:web:0bbe18f6f44b758f272453"
-};
-
-const app = initializeApp(firebaseConfig);
-const db  = getFirestore(app);
-// Lee del catálogo PÚBLICO (copia limpia), no de 'estacion' que está protegido
-const docRef = doc(db, 'catalogoPublico', 'actual');
+// 13/12/2026: los precios ya NO vienen de Firebase (programa viejo, congelado) sino
+// de Don Ramón, en vivo. Hace falta WhatsApp + clave de mayorista.
+const API = 'https://guemes2.fmsurpinto.com';
 
 // Estado de la app
 const state = {
@@ -251,87 +241,75 @@ setTimeout(() => {
   window.actualizarCarritoFlotante = actualizarCarritoFlotante;
 }, 100);
 
-// ============== Sincronización en tiempo real ==============
-onSnapshot(docRef, (snap) => {
-  _firebaseListo = true;
-  if(!snap.exists()){
-    console.warn('Catálogo público no existe');
-    return;
-  }
-  const data = snap.data();
-  state.productos = data.items || [];
-  state.clientes  = data.mayoristas || [];
-  _datosCargados = true;
-  console.log('📡 Datos recibidos: ' + state.productos.length + ' productos, ' + state.clientes.length + ' clientes');
-  // Si ya estábamos logueados, refrescar la UI
-  if(state.clienteActual){
+// ============== Datos desde Don Ramón ==============
+async function pedirAlServidor(ruta, cuerpo){
+  const r = await fetch(API + ruta, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(cuerpo) });
+  const d = await r.json().catch(() => ({}));
+  if(!r.ok) throw Object.assign(new Error(d.error || ('Error ' + r.status)), { status: r.status });
+  return d;
+}
+function aplicarDatos(d){
+  state.productos = d.items || [];
+  console.log('📡 Datos recibidos: ' + state.productos.length + ' productos');
+  mostrarFechaPrecios(Number(d.actualizado) || 0);
+}
+// Cada 3 minutos (y al volver a la pestaña) se vuelven a pedir los precios
+async function refrescarPrecios(){
+  const wsp = localStorage.getItem('mayorista_wsp'), clave = localStorage.getItem('mayorista_clave');
+  if(!wsp || !clave || !state.clienteActual) return;
+  try{
+    aplicarDatos(await pedirAlServidor('/api/mayorista/entrar', { wsp, clave }));
     renderProductos();
+  }catch(e){ console.warn('No se pudieron refrescar los precios:', e.message); }
+}
+setInterval(refrescarPrecios, 180000);
+document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') refrescarPrecios(); });
+
+// Muestra hace cuánto se publicaron estos precios. Si el sistema dejó de
+// subir, el cliente (y el dueño) lo ven en pantalla en vez de enterarse tarde.
+function mostrarFechaPrecios(ts){
+  const barra = document.getElementById('barra-fecha');
+  if(!barra || !ts) return;
+  const dias = Math.floor((Date.now() - ts) / 86400000);
+  const f = new Date(ts);
+  const cuando = f.toLocaleDateString('es-AR') + ' ' +
+                 f.toLocaleTimeString('es-AR', {hour:'2-digit', minute:'2-digit'});
+  if(dias >= 1){
+    barra.style.background = '#fdecea';
+    barra.style.color = '#922b21';
+    barra.textContent = '⚠️ Precios actualizados el ' + cuando + ' (hace ' + dias +
+                        ' día' + (dias !== 1 ? 's' : '') + '). Confirmá con la administración antes de pedir.';
+  } else {
+    barra.style.background = '#e9f7ef';
+    barra.style.color = '#1e7e46';
+    barra.textContent = '✅ Precios actualizados hoy, ' + cuando;
   }
-}, (err) => {
-  console.warn('Firebase listener error:', err);
-  _firebaseListo = true; // marcamos listo para que muestre el error real
-});
+  barra.style.display = 'block';
+}
 
 // ============== LOGIN ==============
-let _firebaseListo = false;
-let _datosCargados = false;
-
-window.hacerLogin = function(){
+window.hacerLogin = async function(){
   const wsp = document.getElementById('login-wsp').value.trim().replace(/\D/g,'');
   const clave = document.getElementById('login-clave').value.trim();
   const errBox = document.getElementById('login-error');
   errBox.style.display = 'none';
-
+  errBox.style.color = '#c0392b';
   if(!wsp || !clave){
     errBox.textContent = '⚠️ Completá WhatsApp y clave';
     errBox.style.display = 'block';
     return;
   }
-  
-  if(!_firebaseListo){
-    errBox.textContent = '⏳ Conectando con el servidor... probá de nuevo en 5 segundos';
+  try{
+    const d = await pedirAlServidor('/api/mayorista/entrar', { wsp, clave });
+    aplicarDatos(d);
+    state.clienteActual = d.cliente;
+    localStorage.setItem('mayorista_wsp', wsp);
+    localStorage.setItem('mayorista_clave', clave);
+    mostrarApp();
+  }catch(e){
+    errBox.textContent = e.status ? e.message : '⏳ No se pudo conectar con el servidor. Probá de nuevo en unos segundos.';
     errBox.style.display = 'block';
-    return;
   }
-  
-  if(state.clientes.length === 0){
-    errBox.textContent = '⏳ Cargando datos de clientes... probá de nuevo en 3 segundos';
-    errBox.style.display = 'block';
-    // Reintentar automáticamente cuando lleguen los datos
-    setTimeout(() => {
-      if(state.clientes.length > 0 && document.getElementById('login-wrap').style.display !== 'none'){
-        errBox.textContent = '✅ Datos cargados, tocá "Ingresar" otra vez';
-        errBox.style.color = '#27ae60';
-      }
-    }, 3000);
-    return;
-  }
-
-  errBox.style.color = '#c0392b';
-
-  // Buscar cliente
-  const cli = state.clientes.find(c =>
-    c.esMayorista &&
-    String(c.whatsappMayorista||'').replace(/\D/g,'') === wsp &&
-    String(c.claveMayorista||'').trim() === clave
-  );
-
-  if(!cli){
-    // Diagnóstico más detallado
-    const mismoWsp = state.clientes.find(c => c.esMayorista && String(c.whatsappMayorista||'').replace(/\D/g,'') === wsp);
-    if(mismoWsp){
-      errBox.textContent = '❌ Clave incorrecta. Verificá la clave que te dieron.';
-    } else {
-      errBox.textContent = '❌ Ese WhatsApp no está habilitado como mayorista. Comunicate con la administración.';
-    }
-    errBox.style.display = 'block';
-    return;
-  }
-
-  state.clienteActual = cli;
-  localStorage.setItem('mayorista_wsp', wsp);
-  localStorage.setItem('mayorista_clave', clave);
-  mostrarApp();
 };
 
 window.cerrarSesion = function(){
@@ -347,33 +325,24 @@ function mostrarApp(){
   document.getElementById('login-wrap').style.display = 'none';
   document.getElementById('app').style.display = 'block';
   const c = state.clienteActual;
-  document.getElementById('top-cliente').textContent = `👋 ${c.apellido} ${c.nombre||''}`.trim();
+  document.getElementById('top-cliente').textContent = `👋 ${c.apellido||''} ${c.nombre||''}`.trim() || '👋 Hola';
   renderChipsFamilias();
   renderProductos();
 }
 
 // Auto-login si hay credenciales guardadas
-function intentarAutoLogin(){
+async function intentarAutoLogin(){
   const wsp = localStorage.getItem('mayorista_wsp');
   const clave = localStorage.getItem('mayorista_clave');
   if(!wsp || !clave) return;
-  
-  const intentar = () => {
-    if(state.clientes.length === 0){
-      setTimeout(intentar, 800);
-      return;
-    }
-    const cli = state.clientes.find(c =>
-      c.esMayorista &&
-      String(c.whatsappMayorista||'').replace(/\D/g,'') === wsp &&
-      String(c.claveMayorista||'').trim() === clave
-    );
-    if(cli){
-      state.clienteActual = cli;
-      mostrarApp();
-    }
-  };
-  setTimeout(intentar, 1000);
+  try{
+    const d = await pedirAlServidor('/api/mayorista/entrar', { wsp, clave });
+    aplicarDatos(d);
+    state.clienteActual = d.cliente;
+    mostrarApp();
+  }catch(e){
+    if(e.status === 401){ localStorage.removeItem('mayorista_wsp'); localStorage.removeItem('mayorista_clave'); }
+  }
 }
 intentarAutoLogin();
 
@@ -447,7 +416,7 @@ function renderProductos(){
         <div class="card-info">
           <div class="card-marca">${p.marca || ''}</div>
           <div class="card-nombre">${p.nombre || ''}</div>
-          <span class="card-precio-label">Precio mayorista</span>
+          <span class="card-precio-label">${Number(p.precioLista2) > 0 ? 'Precio mayorista' : 'Precio de lista'}</span>
           <div class="card-precio">$${fmt(precio)}</div>
           <div class="card-actions">
             <div class="card-qty">
@@ -579,7 +548,7 @@ window.enviarPedido = async function(){
     id: 'ped_' + Date.now() + '_' + Math.random().toString(36).slice(2,6),
     timestamp: Date.now(),
     clienteId: cli.id,
-    clienteNombre: `${cli.apellido} ${cli.nombre || ''}`.trim(),
+    clienteNombre: `${cli.apellido || ''} ${cli.nombre || ''}`.trim() || 'Sin nombre',
     clienteWhatsapp: cli.whatsappMayorista,
     items,
     total,
@@ -595,7 +564,11 @@ window.enviarPedido = async function(){
 
   try {
     // Guardar en Firestore
-    await setDoc(doc(db, 'pedidosMayoristas', pedido.id), pedido);
+    const resp = await pedirAlServidor('/api/mayorista/pedido', {
+      wsp: localStorage.getItem('mayorista_wsp'), clave: localStorage.getItem('mayorista_clave'),
+      datos: { items: items.map(i => ({ id: i.id, cantidad: i.cantidad })), formaPago, horarioRetiro, notas }
+    });
+    pedido.id = resp.id; pedido.total = resp.total;
 
     // Abrir WhatsApp al admin
     const wspAdmin = '5493857674790'; // número donde llegan los pedidos
